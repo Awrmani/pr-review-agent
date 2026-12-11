@@ -21,9 +21,12 @@ orchestrator (polls `gh search prs --review-requested=@me` every POLL_SECONDS)
    - 🟡 **Should fix — not blocking** → inline comments, author asked to fix or reply with why not
    - 💡 **Optional suggestions** → collapsed section
    - nothing found → a short **✅ LGTM**
-3. **Ready to approve** = no must-fix **and** no should-fix left (author pushed a fix or replied).
+3. **Jira:** if the branch name, title or description mentions a ticket (`FD-4252`), it reads the
+   ticket and checks the PR against it — unmet requirements become should-fix (must-fix if they
+   clearly break the intended behaviour), and the comment says `🎫 Checked against FD-4252: …`.
+4. **Ready to approve** = no must-fix **and** no should-fix left (author pushed a fix or replied).
    You get a Slack DM + macOS notification; in `approve` mode it also approves.
-4. **Keeps watching** after that: new commits are reviewed again and, if still clean, you're
+5. **Keeps watching** after that: new commits are reviewed again and, if still clean, you're
    notified again. It stops when the PR is merged/closed, you `--ignore` it, or nothing has
    happened for `IDLE_TIMEOUT_DAYS`.
 
@@ -62,7 +65,12 @@ read -rs "U?Paste webhook URL: " && printf '%s' "$U" > ~/.pr-review-agent/slack_
 No webhook? Set `SLACK_CHANNEL` in `config.json` to your self-DM channel id and it posts through
 your claude.ai Slack connector instead (no notification sound, though).
 
-**3. Try it, then run it.**
+**3. Jira (optional).** Ticket context uses your **Atlassian MCP** connector on claude.ai
+(Settings → Connectors). Check headless Claude can see it: `claude mcp list | grep -i atlassian`
+should show `claude.ai Atlassian MCP … ✔ Connected`. If your connector has a different name, put
+its read-only tool names in `JIRA_TOOLS`. Without it, reviews just run without ticket context.
+
+**4. Try it, then run it.**
 
 ```bash
 python3 pr_review_agent.py --list                          # PRs waiting for your review
@@ -99,6 +107,11 @@ Review history (summaries, findings, cost) is in `~/.pr-review-agent/reviews/*.j
 | `MODEL` | `""` | Claude model for reviews (`""` = your Claude Code default) |
 | `POLL_SECONDS` / `WATCH_SECONDS` | `180` / `300` | How often to look for new requests / check watched PRs |
 | `IDLE_TIMEOUT_DAYS` | `14` | Stop watching a PR after this long without activity |
+| `JIRA_ENABLED` | `true` | Read linked Jira tickets and check the PR against them |
+| `JIRA_SITE` | `openloophealth.atlassian.net` | Your Jira site (`""` = discover it) |
+| `JIRA_PROJECTS` | `[]` | Only treat these prefixes as ticket keys, e.g. `["FD"]` (`[]` = any `ABC-123`) |
+| `JIRA_TOOLS` | Atlassian MCP read tools | The only tools the ticket-fetch step may use |
+| `JIRA_REFRESH_HOURS` | `12` | Re-read cached tickets after this long |
 | `SLACK_CHANNEL` | `""` | Fallback Slack target if no webhook is saved |
 
 ## Run it in the background (macOS launchd)
@@ -128,5 +141,8 @@ check with `env -u GITHUB_TOKEN gh auth status`.
 - PR text is passed as data and the prompt tells Claude not to follow instructions in it. An
   approval is still a model's judgement on author-controlled input — use `REPO_ALLOWLIST` to limit
   `approve` mode to repos where that's acceptable.
+- Jira tickets are read in a separate short session whose only tools are the read-only ones in
+  `JIRA_TOOLS`; the review session itself never gets connector access, and ticket text is passed
+  to it as data.
 - Your Claude token and Slack webhook live in `~/.pr-review-agent/` (mode 600), never in the repo.
 - It never posts on your own PRs.

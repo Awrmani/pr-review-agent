@@ -17,5 +17,14 @@
   "SLACK_CHANNEL": "",
   "SLACK_MODEL": "claude-haiku-5-5",
   "ERROR_RETRY_MINUTES": 60,
-  "SHOULD_FIX_BLOCKS_READY": true
+  "SHOULD_FIX_BLOCKS_READY": true,
+  "JIRA_ENABLED": true,
+  "JIRA_SITE": "openloophealth.atlassian.net",
+  "JIRA_PROJECTS": [],
+  "JIRA_TOOLS": [
+    "mcp__claude_ai_Atlassian_MCP__getAccessibleAtlassianResources",
+    "mcp__claude_ai_Atlassian_MCP__getJiraIssue"
+  ],
+  "JIRA_MODEL": "claude-haiku-5-5",
+  "JIRA_REFRESH_HOURS": 12
 }

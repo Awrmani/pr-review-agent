@@ -17,7 +17,7 @@ Description:
 Conversation so far:
 {conversation}
 PR>>>
-{previous}
+{previous}{ticket}
 ## How to review
 1. `git diff origin/{base}...HEAD --stat`, then read the full diff (`git diff origin/{base}...HEAD`).
 2. Open the surrounding code for anything non-trivial — callers, types, tests, migrations,
