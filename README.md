@@ -1,0 +1,132 @@
+# PR review agent
+
+A local agent that watches GitHub for PRs requesting **your** review and gives each one its own
+Claude reviewer. Each reviewer comments on the PR, keeps watching it, re-reviews every new push
+(or author reply), and pings you on Slack when the PR is ready to approve.
+
+```
+orchestrator (polls `gh search prs --review-requested=@me` every POLL_SECONDS)
+ └─ PR worker per PR  (checks the PR every WATCH_SECONDS)
+     └─ headless `claude -p` review per new revision, read-only tools, structured output:
+        summary / must_fix[] / should_fix[] / suggestions[] / resolved_previous[]
+```
+
+## What it does on each PR
+
+1. **New commit** → checks the PR out in an isolated worktree (`~/.pr-review-agent/worktrees`,
+   never your own clones) → Claude reviews it with the previous findings and the PR conversation
+   as context.
+2. **Posts a review comment every time:**
+   - 🔴 **Must fix — blocking** → inline comments
+   - 🟡 **Should fix — not blocking** → inline comments, author asked to fix or reply with why not
+   - 💡 **Optional suggestions** → collapsed section
+   - nothing found → a short **✅ LGTM**
+3. **Ready to approve** = no must-fix **and** no should-fix left (author pushed a fix or replied).
+   You get a Slack DM + macOS notification; in `approve` mode it also approves.
+4. **Keeps watching** after that: new commits are reviewed again and, if still clean, you're
+   notified again. It stops when the PR is merged/closed, you `--ignore` it, or nothing has
+   happened for `IDLE_TIMEOUT_DAYS`.
+
+## Setup
+
+Requirements: macOS or Linux, Python 3.10+, [`gh`](https://cli.github.com) logged in
+(`gh auth login`), and [Claude Code](https://claude.com/claude-code) logged in.
+
+```bash
+git clone https://github.com/Awrmani/pr-review-agent.git
+cd pr-review-agent
+cp config.example.json config.json        # your personal settings (git-ignored)
+```
+
+**1. Claude login that doesn't expire.** Interactive logins expire after a while; for an always-on
+agent create a 1-year token. Run this in a normal terminal, then paste the token at the prompt
+(nothing is shown while you paste):
+
+```bash
+claude setup-token
+read -rs "T?Paste token: " && printf '%s' "$T" > ~/.pr-review-agent/claude_oauth_token && chmod 600 ~/.pr-review-agent/claude_oauth_token && unset T
+```
+
+(`mkdir -p ~/.pr-review-agent` first if it doesn't exist; in bash use `read -rsp "Paste token: " T`.)
+
+**2. Slack notifications (optional).** Slack doesn't notify you about messages you send yourself,
+so let a workflow DM you:
+Slack → **Workflow Builder** → new workflow → trigger **"From a webhook"** with a text variable
+`message` (optional: `pr_url`, `pr`, `title`, `status`) → step **"Send a message to a person"**
+→ you → insert `message` → publish. Save the webhook URL:
+
+```bash
+read -rs "U?Paste webhook URL: " && printf '%s' "$U" > ~/.pr-review-agent/slack_webhook_url && chmod 600 ~/.pr-review-agent/slack_webhook_url && unset U
+```
+
+No webhook? Set `SLACK_CHANNEL` in `config.json` to your self-DM channel id and it posts through
+your claude.ai Slack connector instead (no notification sound, though).
+
+**3. Try it, then run it.**
+
+```bash
+python3 pr_review_agent.py --list                          # PRs waiting for your review
+python3 pr_review_agent.py --pr owner/repo#123 --mode dry-run   # one review, nothing posted
+python3 pr_review_agent.py                                 # run it (Ctrl-C to stop)
+```
+
+On the very first start, PRs that are *already* waiting for you are skipped so you don't get a
+burst of reviews on old PRs. Set `REVIEW_EXISTING_ON_START: true` to include them, or use `--pr`.
+
+## Everyday commands
+
+```bash
+python3 pr_review_agent.py --status                        # what every worker is doing
+python3 pr_review_agent.py --ignore <PR URL or owner/repo#123>    # stop watching a PR
+python3 pr_review_agent.py --unignore owner/repo#123       # watch it again
+tail -f ~/.pr-review-agent/logs/agent.log
+```
+
+Review history (summaries, findings, cost) is in `~/.pr-review-agent/reviews/*.jsonl`.
+
+## Configuration (`config.json`)
+
+| Key | Default | What it does |
+|---|---|---|
+| `MODE` | `comment` | `dry-run` (post nothing), `comment` (post reviews, never approve), `approve` (also approve) |
+| `SHOULD_FIX_BLOCKS_READY` | `true` | Hold "ready to approve" while should-fix items are open |
+| `REQUIRE_GREEN_CI` | `false` | Wait for passing CI before "ready to approve" |
+| `REQUEST_CHANGES_ON_MUST_FIX` | `false` | Post must-fix reviews as *Request changes* instead of *Comment* |
+| `REVIEW_EXISTING_ON_START` | `false` | Review PRs that were already waiting at first start |
+| `REPO_ALLOWLIST` / `REPO_BLOCKLIST` | `[]` | Limit which repos it reviews, e.g. `["HeyRevia/ace"]` |
+| `MAX_PARALLEL_REVIEWS` | `2` | Concurrent Claude reviews |
+| `MAX_BUDGET_USD` | `5` | Spend cap per review run |
+| `MODEL` | `""` | Claude model for reviews (`""` = your Claude Code default) |
+| `POLL_SECONDS` / `WATCH_SECONDS` | `180` / `300` | How often to look for new requests / check watched PRs |
+| `IDLE_TIMEOUT_DAYS` | `14` | Stop watching a PR after this long without activity |
+| `SLACK_CHANNEL` | `""` | Fallback Slack target if no webhook is saved |
+
+## Run it in the background (macOS launchd)
+
+```bash
+./install_launchd.sh            # starts at login, restarts if it dies
+./install_launchd.sh uninstall
+```
+
+launchd doesn't see shell env vars like `GITHUB_TOKEN`, so `gh` falls back to its keyring login —
+check with `env -u GITHUB_TOKEN gh auth status`.
+
+## Troubleshooting
+
+- **"paused: claude is not logged in"** — the Claude login expired. All reviews pause (no PR is
+  marked failed) and resume by themselves once it works; set up the token in step 1 to avoid it.
+  Review sessions ignore `CLAUDE*`/`ANTHROPIC*` variables from the shell they were started in, so
+  starting the agent from the Claude desktop app's terminal is fine.
+- **A PR is in `error`** — 5 failed reviews in a row. It's retried automatically after
+  `ERROR_RETRY_MINUTES` or when review is re-requested; details are in `--status` and the log.
+- **Re-requesting review** on GitHub makes it review the PR again, even with no new commits.
+
+## Safety
+
+- Claude runs with `--strict-mcp-config` (none of your MCP servers) and read-only tools only:
+  `Read/Grep/Glob` and `git diff|log|show|blame|merge-base`. No edits, no network, no other shell.
+- PR text is passed as data and the prompt tells Claude not to follow instructions in it. An
+  approval is still a model's judgement on author-controlled input — use `REPO_ALLOWLIST` to limit
+  `approve` mode to repos where that's acceptable.
+- Your Claude token and Slack webhook live in `~/.pr-review-agent/` (mode 600), never in the repo.
+- It never posts on your own PRs.
