@@ -410,6 +410,18 @@ def ticket_block(tickets: list[dict]) -> str:
     return "\n".join(parts)
 
 
+class _Blank(dict):
+    """format_map dict: a placeholder the code doesn't fill becomes empty instead of a KeyError."""
+    def __missing__(self, key):
+        log.warning("review_prompt.md has unknown placeholder {%s}; leaving it empty", key)
+        return ""
+
+
+# Read once at startup, so a running orchestrator keeps a template that matches its own code
+# (editing the file while it runs used to crash every review with KeyError).
+REVIEW_TEMPLATE = (HERE / "review_prompt.md").read_text()
+
+
 def build_prompt(owner_repo: str, pr: dict, prev: PRState) -> str:
     convo = []
     for c in (pr.get("comments") or [])[-30:]:
@@ -425,15 +437,14 @@ def build_prompt(owner_repo: str, pr: dict, prev: PRState) -> str:
     if prev.open_should_fix:
         prev_block += ("\n## Should-fix items you raised previously\n" + fmt(prev.open_should_fix) +
                        "\nOnly repeat one if it is still present AND the author hasn't replied declining it.\n")
-    template = (HERE / "review_prompt.md").read_text()
-    return template.format(
+    return REVIEW_TEMPLATE.format_map(_Blank(
         repo=owner_repo, number=pr["number"], title=pr["title"], author=pr["author"]["login"],
         base=pr["baseRefName"], head=pr["headRefName"], sha=pr["headRefOid"],
         body=(pr.get("body") or "(no description)")[:6000],
         conversation="\n".join(convo) or "(none)",
         previous=prev_block,
         ticket=ticket_block((prev.jira or {}).get("tickets", [])),
-    )
+    ))
 
 
 def run_claude_review(cfg, wt: Path, prompt: str) -> dict:
@@ -495,6 +506,7 @@ AUTH_MARKERS = ("failed to authenticate", "claude auth login", "not logged in", 
 
 
 MAX_REVIEW_FAILURES = 5
+MAX_TICK_CRASHES = 12  # consecutive failed checks (~1h at WATCH_SECONDS=300) before a worker parks in "error"
 
 
 SLACK_TOOL = "mcp__claude_ai_Slack__slack_send_message"
@@ -564,15 +576,23 @@ class PRWorker(threading.Thread):
 
     def run(self):
         log.info("[%s] worker started", self.key)
+        crashes = 0
         try:
             while not self.o.stopping.is_set():
-                if self.tick():
-                    break
+                try:
+                    if self.tick():
+                        break
+                    crashes = 0
+                except Exception as e:  # noqa: BLE001
+                    crashes += 1
+                    if crashes >= MAX_TICK_CRASHES:
+                        log.exception("[%s] worker failed %d times in a row; giving up for now", self.key, crashes)
+                        self.state.status, self.state.note = "error", str(e)[:500]
+                        self.state.save()
+                        break
+                    log.warning("[%s] check failed (%d/%d), will retry: %s",
+                                self.key, crashes, MAX_TICK_CRASHES, str(e)[:300])
                 self.o.stopping.wait(self.o.cfg["WATCH_SECONDS"])
-        except Exception as e:  # noqa: BLE001
-            log.exception("[%s] worker crashed", self.key)
-            self.state.status, self.state.note = "error", str(e)[:500]
-            self.state.save()
         finally:
             if self.state.status not in ("watching", "ready", "approved"):
                 drop_checkout(self.repo, self.number)
@@ -939,6 +959,29 @@ class Orchestrator:
             if st:
                 st.save()
             self.spawn(repo, number)
+        self.retry_errored(ignored)
+
+    def retry_errored(self, ignored: set):
+        """Restart workers for PRs parked in "error" once the cooldown has passed. The worker
+        itself notices if the PR was merged/closed meanwhile and stops."""
+        now = datetime.now(timezone.utc)
+        for p in STATE_DIR.glob("*.json"):
+            try:
+                st = PRState(**json.loads(p.read_text()))
+            except Exception:  # noqa: BLE001
+                continue
+            if st.status != "error" or st.key in ignored or st.key in self.workers:
+                continue
+            ts = st.saved_at or st.last_activity
+            age_min = (now - datetime.fromisoformat(ts)).total_seconds() / 60 if ts else 1e9
+            if age_min < self.cfg["ERROR_RETRY_MINUTES"]:
+                continue
+            log.info("[%s] retrying after error (%.0f min old)", st.key, age_min)
+            st.failures = 0
+            st.status = "watching"
+            st.save()
+            repo, num = st.key.rsplit("#", 1)
+            self.spawn(repo, int(num))
 
     def loop(self):
         self.baseline()
