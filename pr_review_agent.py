@@ -30,7 +30,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -44,6 +44,10 @@ LOG_DIR = HOME / "logs"
 IGNORE_FILE = HOME / "ignored.json"           # PRs you told it to stop watching (--ignore)
 SLACK_WEBHOOK_FILE = HOME / "slack_webhook_url"   # optional: Slack Workflow Builder webhook URL, chmod 600
 TOKEN_FILE = HOME / "claude_oauth_token"   # optional: output of `claude setup-token`, chmod 600
+CMD_DIR = HOME / "commands"                # actions queued by the terminal UI (re-review, approved, ...)
+CHAT_DIR = HOME / "chats"                  # per-PR chat sessions started from the terminal UI
+ORCH_FILE = HOME / "orchestrator.json"     # heartbeat of the running orchestrator (read by the UI)
+LOCK_FILE = HOME / "orchestrator.lock"     # only one orchestrator at a time
 
 DEFAULT_CONFIG = {
     "MODE": "dry-run",                 # dry-run | comment | approve
@@ -71,7 +75,10 @@ DEFAULT_CONFIG = {
     "JIRA_MODEL": "claude-haiku-5-5",
     "JIRA_REFRESH_HOURS": 12,          # re-fetch cached tickets after this long
     "SLACK_CHANNEL": "",               # e.g. your self-DM id "D0..."; "" = no Slack messages
-    "SLACK_MODEL": "claude-haiku-5-5", # cheap model just to relay the message         # an errored PR that still wants your review is retried after this
+    "SLACK_MODEL": "claude-haiku-5-5", # cheap model just to relay the message
+    "CHAT_MODEL": "",                  # model for chatting with a PR's agent in the UI; "" = review MODEL
+    "CHAT_BUDGET_USD": 2,              # per chat message
+    "APPROVE_MESSAGE": "LGTM",         # body of approvals you make from the UI         # an errored PR that still wants your review is retried after this
 }
 
 log = logging.getLogger("pr-agent")
@@ -149,6 +156,12 @@ class PRState:
     first_seen: str = field(default_factory=now_iso)
     last_activity: str = field(default_factory=now_iso)
     note: str = ""
+    title: str = ""
+    author: str = ""
+    url: str = ""
+    head_sha: str = ""
+    ci: str = ""
+    reviewing_since: str = ""      # set while a claude review is running
 
     @property
     def path(self) -> Path:
@@ -163,7 +176,89 @@ class PRState:
         p = STATE_DIR / (key.replace("/", "__").replace("#", "__") + ".json")
         if not p.exists():
             return None
-        return cls(**json.loads(p.read_text()))
+        return cls.from_dict(json.loads(p.read_text()))
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PRState":
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+
+def key_slug(key: str) -> str:
+    return key.replace("/", "__").replace("#", "__")
+
+
+# --------------------------------------------------------------------------- UI command channel
+# The terminal UI never edits a state file that a running worker owns; it drops a command file
+# instead, and whoever owns the PR's state (its worker, or the orchestrator) applies it.
+def send_command(key: str, action: str, **extra):
+    d = CMD_DIR / key_slug(key)
+    d.mkdir(parents=True, exist_ok=True)
+    name = f"{time.time_ns()}_{os.getpid()}.json"
+    tmp = d / (name + ".tmp")
+    tmp.write_text(json.dumps({"key": key, "action": action, "at": now_iso(), **extra}))
+    tmp.replace(d / name)
+
+
+def has_commands(key: str) -> bool:
+    d = CMD_DIR / key_slug(key)
+    return d.is_dir() and any(d.glob("*.json"))
+
+
+def take_commands(key: str) -> list[dict]:
+    out = []
+    d = CMD_DIR / key_slug(key)
+    if not d.is_dir():
+        return out
+    for f in sorted(d.glob("*.json")):
+        claimed = f.with_suffix(".claimed")
+        try:
+            f.rename(claimed)  # atomic claim: two readers can't both apply it
+        except FileNotFoundError:
+            continue
+        try:
+            out.append(json.loads(claimed.read_text()))
+        except json.JSONDecodeError:
+            pass
+        claimed.unlink(missing_ok=True)
+    return out
+
+
+def apply_command(st: PRState, cmd: dict) -> bool:
+    """Apply a UI command to a PR state. Returns True if the PR needs a (re)started worker."""
+    action = cmd.get("action")
+    if action == "rereview":
+        st.last_reviewed_sha = st.ready_sha = ""
+        st.failures = 0
+        if st.status not in ("watching", "ready", "approved"):
+            st.status = "watching"
+        st.note = "re-review requested from the UI"
+        return True
+    if action == "approved":  # you approved it yourself from the UI
+        sha = cmd.get("sha") or st.head_sha or st.last_reviewed_sha
+        st.status, st.ready_sha = "approved", sha
+        st.note = f"approved by you at {sha[:8]}"
+        return False
+    if action == "skip":
+        st.status, st.note = "ignored", "skipped from the UI"
+        return False
+    if action == "unskip":
+        if st.status == "ignored":
+            st.status, st.note = "watching", "unskipped from the UI"
+        return True
+    return False
+
+
+def orchestrator_info() -> dict | None:
+    """Heartbeat of the running orchestrator, or None if none is running."""
+    try:
+        info = json.loads(ORCH_FILE.read_text())
+        os.kill(int(info["pid"]), 0)
+        return info
+    except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError, ProcessLookupError):
+        return None
+    except PermissionError:
+        return info
 
 
 # --------------------------------------------------------------------------- git
@@ -592,21 +687,39 @@ class PRWorker(threading.Thread):
                         break
                     log.warning("[%s] check failed (%d/%d), will retry: %s",
                                 self.key, crashes, MAX_TICK_CRASHES, str(e)[:300])
-                self.o.stopping.wait(self.o.cfg["WATCH_SECONDS"])
+                self.wait()
         finally:
             if self.state.status not in ("watching", "ready", "approved"):
                 drop_checkout(self.repo, self.number)
             log.info("[%s] worker stopped (%s)", self.key, self.state.status)
             self.o.worker_done(self.key)
 
+    def wait(self):
+        """Sleep WATCH_SECONDS, but wake up right away when the UI queues a command."""
+        end = time.monotonic() + self.o.cfg["WATCH_SECONDS"]
+        while not self.o.stopping.is_set() and time.monotonic() < end:
+            if has_commands(self.key):
+                return
+            self.o.stopping.wait(2)
+
     def tick(self) -> bool:
         """Returns True when the worker should stop."""
         cfg, st = self.o.cfg, self.state
+        cmds = take_commands(self.key)
+        for c in cmds:
+            log.info("[%s] UI: %s", self.key, c.get("action"))
+            apply_command(st, c)
+        if cmds:
+            st.save()
         if self.key in load_ignored():
             st.status, st.note = "ignored", "stopped by --ignore"
             st.save()
             return True
         pr = pr_view(self.repo, self.number)
+        seen = (pr["title"], pr["author"]["login"], pr["url"], pr["headRefOid"], ci_state(pr))
+        if seen != (st.title, st.author, st.url, st.head_sha, st.ci):
+            st.title, st.author, st.url, st.head_sha, st.ci = seen
+            st.save()
 
         if pr["state"] != "OPEN":
             st.status, st.note = "closed", pr["state"].lower()
@@ -688,7 +801,12 @@ class PRWorker(threading.Thread):
         self.refresh_jira(pr)
         prompt = build_prompt(self.repo, pr, st)
         with self.o.review_slots:
-            result = run_claude_review(cfg, wt, prompt)
+            st.reviewing_since = now_iso()
+            st.save()
+            try:
+                result = run_claude_review(cfg, wt, prompt)
+            finally:
+                st.reviewing_since = ""
 
         prev_held = bool(st.open_must_fix or (st.open_should_fix and cfg["SHOULD_FIX_BLOCKS_READY"]))
         must_fix = result.get("must_fix", [])
@@ -883,7 +1001,7 @@ class Orchestrator:
     def resume_watching(self):
         """Restart workers for PRs we were watching before a restart (review request is gone once we post)."""
         for p in STATE_DIR.glob("*.json"):
-            st = PRState(**json.loads(p.read_text()))
+            st = PRState.from_dict(json.loads(p.read_text()))
             if st.status in ("watching", "ready", "approved") and st.key not in load_ignored():
                 repo, num = st.key.rsplit("#", 1)
                 self.spawn(repo, int(num))
@@ -967,7 +1085,7 @@ class Orchestrator:
         now = datetime.now(timezone.utc)
         for p in STATE_DIR.glob("*.json"):
             try:
-                st = PRState(**json.loads(p.read_text()))
+                st = PRState.from_dict(json.loads(p.read_text()))
             except Exception:  # noqa: BLE001
                 continue
             if st.status != "error" or st.key in ignored or st.key in self.workers:
@@ -983,19 +1101,73 @@ class Orchestrator:
             repo, num = st.key.rsplit("#", 1)
             self.spawn(repo, int(num))
 
+    def dispatch_commands(self):
+        """Apply UI commands for PRs that have no running worker (a worker applies its own)."""
+        if not CMD_DIR.is_dir():
+            return
+        for d in CMD_DIR.iterdir():
+            files = sorted(d.glob("*.json")) if d.is_dir() else []
+            if not files:
+                continue
+            try:
+                key = json.loads(files[0].read_text())["key"]
+            except (OSError, json.JSONDecodeError, KeyError):
+                files[0].unlink(missing_ok=True)
+                continue
+            with self.lock:
+                if key in self.workers:
+                    continue
+            st = PRState.load(key) or PRState(key=key)
+            start = False
+            for c in take_commands(key):
+                log.info("[%s] UI: %s", key, c.get("action"))
+                start = apply_command(st, c) or start
+            st.save()
+            if start and key not in load_ignored():
+                repo, num = key.rsplit("#", 1)
+                self.spawn(repo, int(num))
+
+    def heartbeat(self, started: str):
+        with self.lock:
+            active = list(self.workers)
+        info = {"pid": os.getpid(), "me": self.me, "mode": self.cfg["MODE"], "started": started,
+                "last_poll": now_iso(), "workers": active, "auth_broken": self.auth_broken.is_set()}
+        tmp = ORCH_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(info, indent=2))
+        tmp.replace(ORCH_FILE)
+
     def loop(self):
+        import fcntl
+        self._lock_fh = open(LOCK_FILE, "w")
+        try:
+            fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            other = orchestrator_info()
+            sys.exit(f"another orchestrator is already running (pid {other['pid'] if other else '?'}); not starting a second one")
+        started = now_iso()
         self.baseline()
         self.resume_watching()
         log.info("orchestrator up as @%s, mode=%s", self.me, self.cfg["MODE"])
-        while not self.stopping.is_set():
-            try:
-                self.poll_once()
-            except Exception:  # noqa: BLE001
-                log.exception("poll failed")
-            with self.lock:
-                active = list(self.workers)
-            log.info("watching %d PR(s): %s", len(active), ", ".join(active) or "-")
-            self.stopping.wait(self.cfg["POLL_SECONDS"])
+        next_poll = 0.0
+        try:
+            while not self.stopping.is_set():
+                if time.monotonic() >= next_poll:
+                    try:
+                        self.poll_once()
+                    except Exception:  # noqa: BLE001
+                        log.exception("poll failed")
+                    with self.lock:
+                        active = list(self.workers)
+                    log.info("watching %d PR(s): %s", len(active), ", ".join(active) or "-")
+                    next_poll = time.monotonic() + self.cfg["POLL_SECONDS"]
+                try:
+                    self.dispatch_commands()
+                    self.heartbeat(started)
+                except Exception:  # noqa: BLE001
+                    log.exception("command dispatch failed")
+                self.stopping.wait(2)
+        finally:
+            ORCH_FILE.unlink(missing_ok=True)
 
     def stop(self, *_):
         log.info("stopping…")
@@ -1022,9 +1194,12 @@ def main():
     ap.add_argument("--ignore", nargs="+", metavar="PR", help="stop watching these PRs (owner/repo#123 or URL)")
     ap.add_argument("--unignore", nargs="+", metavar="PR", help="let these PRs be watched again")
     ap.add_argument("--pr", help="review a single PR now, e.g. HeyRevia/ace#3136 (ignores the first-start baseline)")
+    ap.add_argument("--ui", action="store_true", help="open the terminal UI (installs Textual into ./.venv on first run)")
     args = ap.parse_args()
+    if args.ui:
+        os.execv(str(HERE / "prs"), [str(HERE / "prs")])
 
-    for d in (STATE_DIR, REPOS_DIR, WORKTREES_DIR, REVIEWS_DIR, LOG_DIR):
+    for d in (STATE_DIR, REPOS_DIR, WORKTREES_DIR, REVIEWS_DIR, LOG_DIR, CMD_DIR, CHAT_DIR):
         d.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",

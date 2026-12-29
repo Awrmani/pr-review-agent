@@ -26,5 +26,8 @@
     "mcp__claude_ai_Atlassian_MCP__getJiraIssue"
   ],
   "JIRA_MODEL": "claude-haiku-5-5",
-  "JIRA_REFRESH_HOURS": 12
+  "JIRA_REFRESH_HOURS": 12,
+  "CHAT_MODEL": "",
+  "CHAT_BUDGET_USD": 2,
+  "APPROVE_MESSAGE": "LGTM"
 }

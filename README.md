@@ -81,6 +81,43 @@ python3 pr_review_agent.py                                 # run it (Ctrl-C to s
 On the very first start, PRs that are *already* waiting for you are skipped so you don't get a
 burst of reviews on old PRs. Set `REVIEW_EXISTING_ON_START: true` to include them, or use `--pr`.
 
+## Terminal UI
+
+```bash
+./prs                      # or: python3 pr_review_agent.py --ui
+ln -s "$PWD/prs" ~/.local/bin/prs   # optional: run `prs` from anywhere
+```
+
+The first run installs [Textual](https://textual.textualize.io/) into `./.venv`. The agent itself
+stays stdlib-only. The UI is just a client: the agent keeps reviewing when you close it.
+
+**PR list.** It shows every PR the agent is handling: status (⟳ reviewing, ✅ ready, 🔴 must-fix,
+🟡 should-fix, 👀 watching, ⚠ error), title, author, open must/should counts, CI and when it was
+last reviewed. The top line says whether the agent is running.
+
+| Key | Action |
+|---|---|
+| `Enter` | Open the PR: its latest review, plus a chat with its agent |
+| `r` | Re-review now (also un-skips) |
+| `s` | Skip / un-skip (same as `--ignore` / `--unignore`) |
+| `A` | Approve on GitHub as you (asks first; warns about open items, unreviewed commits, red CI) |
+| `o` | Open on GitHub |
+| `a` | Toggle active / all PRs (including merged, closed, skipped) |
+| `l` | Live agent log |
+| `S` / `X` | Start the agent in the background / stop it |
+
+**PR view.** The latest review is on the left and a chat with that PR's agent is on the right.
+The chat runs in the PR's checkout with the reviewer's read-only tools, and already knows the PR,
+the review and the linked tickets. Ask why something was flagged, or have it dig into a file.
+Follow-up messages continue the same conversation, and the conversation is saved per PR.
+- `/approve`, `/rereview`, `/skip`, `/open`: same as the list keys.
+- `/claude` (or `ctrl+g`): open this conversation in full interactive Claude Code, in the PR's
+  checkout. Exit Claude Code to come back.
+- `/clear`: start a new conversation. `Esc` stops a reply, or goes back when idle.
+
+The UI never edits the state of a PR that a worker is handling. It queues a command in
+`~/.pr-review-agent/commands/`, and the agent applies it within a few seconds.
+
 ## Everyday commands
 
 ```bash
@@ -113,6 +150,8 @@ Review history (summaries, findings, cost) is in `~/.pr-review-agent/reviews/*.j
 | `JIRA_TOOLS` | Atlassian MCP read tools | The only tools the ticket-fetch step may use |
 | `JIRA_REFRESH_HOURS` | `12` | Re-read cached tickets after this long |
 | `SLACK_CHANNEL` | `""` | Fallback Slack target if no webhook is saved |
+| `CHAT_MODEL` / `CHAT_BUDGET_USD` | `""` / `2` | Model (`""` = `MODEL`) and spend cap per chat message in the UI |
+| `APPROVE_MESSAGE` | `LGTM` | Body of approvals you make from the UI |
 
 ## Run it in the background (macOS launchd)
 
@@ -146,3 +185,8 @@ check with `env -u GITHUB_TOKEN gh auth status`.
   to it as data.
 - Your Claude token and Slack webhook live in `~/.pr-review-agent/` (mode 600), never in the repo.
 - It never posts on your own PRs.
+- The UI chat uses the same read-only sandbox as the reviewer. It can't post or change code;
+  approving, re-reviewing and skipping are always your explicit action in the UI.
+  `/claude` opens normal interactive Claude Code, where anything beyond the read-only tools asks
+  for permission first.
+- Only one agent runs at a time: a second `pr_review_agent.py` refuses to start.

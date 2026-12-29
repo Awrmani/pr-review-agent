@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Terminal UI for the PR review agent. First run installs Textual into ./.venv (the agent itself
+# stays stdlib-only). Symlink it onto your PATH to run `prs` from anywhere:
+#   ln -s "$PWD/prs" ~/.local/bin/prs
+set -euo pipefail
+SELF="$0"; [[ -L "$SELF" ]] && SELF="$(readlink "$SELF")"
+DIR="$(cd "$(dirname "$SELF")" && pwd)"
+VENV="$DIR/.venv"
+if ! "$VENV/bin/python" -c "import textual" 2>/dev/null; then
+  echo "First run: installing the UI dependency (Textual) into $VENV ..."
+  python3 -m venv "$VENV"
+  "$VENV/bin/pip" install -q --disable-pip-version-check -r "$DIR/requirements-ui.txt"
+fi
+exec "$VENV/bin/python" "$DIR/tui.py" "$@"
