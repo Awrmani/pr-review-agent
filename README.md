@@ -88,8 +88,18 @@ burst of reviews on old PRs. Set `REVIEW_EXISTING_ON_START: true` to include the
 ln -s "$PWD/prs" ~/.local/bin/prs   # optional: run `prs` from anywhere
 ```
 
+That one command is all you need. If the agent isn't running, `prs` starts it in the background
+(through launchd if you installed it, otherwise as a detached process), then opens the UI. Quitting
+the UI (`q`) leaves the agent reviewing; `X` stops it. Reopening `prs` later just reconnects. Only one
+copy of the agent can run at a time, so this is safe even if you also start it by hand or with launchd.
+
+- `prs --no-agent` opens the UI without starting the agent (or set `"UI_STARTS_AGENT": false`).
+- Without the UI: `python3 pr_review_agent.py --start` / `--stop`.
+- To have it start at login too, run `./install_launchd.sh` once. launchd restarts it after a crash,
+  but not after you stop it on purpose.
+
 The first run installs [Textual](https://textual.textualize.io/) into `./.venv`. The agent itself
-stays stdlib-only. The UI is just a client: the agent keeps reviewing when you close it.
+stays stdlib-only.
 
 **PR list.** It shows every PR the agent is handling: status (⟳ reviewing, ✅ ready, 🔴 must-fix,
 🟡 should-fix, 👀 watching, ⚠ error), title, author, open must/should counts, CI and when it was

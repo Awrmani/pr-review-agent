@@ -32,7 +32,8 @@ cat > "$PLIST" <<EOF
     <key>HOME</key><string>$HOME</string>
   </dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <!-- restart after crashes, but not after a clean stop (X in the UI, --stop) or when another copy already runs -->
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>60</integer>
   <key>StandardOutPath</key><string>$LOGDIR/launchd.out.log</string>
   <key>StandardErrorPath</key><string>$LOGDIR/launchd.err.log</string>

@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
@@ -478,6 +479,9 @@ class PRListScreen(Screen):
                      f"checked {ago(info.get('last_poll', ''))}", style="dim")
             if info.get("auth_broken"):
                 b.append("   ⚠ reviews paused: Claude login expired (run `claude auth login`)", style="bold red")
+        elif self.app.agent_starting():
+            b.append("◌ starting the agent…", style="bold yellow")
+            b.append("  it runs in the background and keeps going after you quit.", style="dim")
         else:
             b.append("○ agent not running", style="bold red")
             b.append("  — nothing is being reviewed. Press S to start it in the background.", style="dim")
@@ -529,12 +533,9 @@ class PRListScreen(Screen):
         self.app.push_screen(LogScreen())
 
     def action_start_orchestrator(self):
-        if agent.orchestrator_info():
+        if agent.agent_running():
             return self.notify("The agent is already running.")
-        subprocess.Popen([sys.executable, str(HERE / "pr_review_agent.py")], cwd=HERE, start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.notify("Starting the agent in the background (it keeps running after you quit the UI). "
-                    "Press l to watch the log.", timeout=6)
+        self.app.start_agent()
 
     def action_stop_orchestrator(self):
         info = agent.orchestrator_info()
@@ -546,8 +547,7 @@ class PRListScreen(Screen):
                 os.kill(int(info["pid"]), signal.SIGTERM)
                 self.notify("Stopping the agent…")
         self.app.push_screen(ConfirmScreen("Stop the agent?", f"pid {info['pid']}: no PRs are reviewed until "
-                                           "you start it again (S). If it runs under launchd it restarts by itself.",
-                                           "Stop"), done)
+                                           "you start it again (S, or just reopen prs).", "Stop"), done)
 
 
 # --------------------------------------------------------------------------- app
@@ -572,15 +572,42 @@ class PRAgentApp(App):
     #confirm-buttons Button { margin-left: 2; }
     """
 
-    def __init__(self):
+    def __init__(self, autostart: bool = True):
         super().__init__()
         self.cfg = agent.load_config(HERE / "config.json")
         self._me = ""
+        self.autostart = autostart
+        self.starting_until = 0.0  # monotonic deadline while a just-started agent is booting
 
     def on_mount(self):
         for d in (agent.STATE_DIR, agent.CMD_DIR, agent.CHAT_DIR, agent.LOG_DIR):
             d.mkdir(parents=True, exist_ok=True)
         self.push_screen(PRListScreen())
+        if self.autostart and not agent.agent_running():
+            self.start_agent()
+
+    def start_agent(self):
+        """Start the orchestrator detached from the UI: quitting the UI leaves it reviewing."""
+        try:
+            how = agent.start_background()
+        except Exception as e:  # noqa: BLE001
+            return self.notify(f"Couldn't start the agent: {e}", severity="error", timeout=10)
+        self.starting_until = time.monotonic() + 20
+        self.notify(f"Agent {how}. It keeps reviewing after you quit (q); X stops it.", timeout=6)
+        self.set_timer(20, self._check_started)
+
+    def _check_started(self):
+        if agent.agent_running():
+            return
+        tail = ""
+        try:
+            tail = (agent.LOG_DIR / "agent.out.log").read_text().strip().splitlines()[-1][:300]
+        except (OSError, IndexError):
+            pass
+        self.notify("The agent didn't start. " + (tail or "Press l for the log."), severity="error", timeout=15)
+
+    def agent_starting(self) -> bool:
+        return time.monotonic() < self.starting_until and not agent.agent_running()
 
     def me(self) -> str:
         if not self._me:
@@ -667,7 +694,12 @@ class PRAgentApp(App):
 
 
 def main():
-    PRAgentApp().run()
+    import argparse
+    ap = argparse.ArgumentParser(description="Terminal UI for the PR review agent")
+    ap.add_argument("--no-agent", action="store_true",
+                    help="don't start the agent if it isn't running (just browse)")
+    args = ap.parse_args()
+    PRAgentApp(autostart=not args.no_agent and agent.load_config(HERE / "config.json").get("UI_STARTS_AGENT", True)).run()
 
 
 if __name__ == "__main__":

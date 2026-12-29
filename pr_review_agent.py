@@ -261,6 +261,49 @@ def orchestrator_info() -> dict | None:
         return info
 
 
+LAUNCHD_LABEL = "com.local.pr-review-agent"
+LAUNCHD_PLIST = Path.home() / "Library/LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+
+
+def lock_held() -> bool:
+    """True if an orchestrator holds the single-instance lock (works before its first heartbeat)."""
+    import fcntl
+    try:
+        with open(LOCK_FILE, "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def agent_running() -> bool:
+    return bool(orchestrator_info()) or lock_held()
+
+
+def start_background() -> str:
+    """Start the orchestrator detached from this terminal, so it outlives whoever started it.
+    Uses the launchd job if it's installed (so launchd stays in charge), else a detached process.
+    Returns a short description of how it was started."""
+    if agent_running():
+        return "already running"
+    if LAUNCHD_PLIST.exists():
+        uid = os.getuid()
+        p = subprocess.run(["launchctl", "kickstart", f"gui/{uid}/{LAUNCHD_LABEL}"], capture_output=True, text=True)
+        if p.returncode == 0:
+            return "started via launchd"
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    out = open(LOG_DIR / "agent.out.log", "ab")
+    proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve())], cwd=str(Path(__file__).resolve().parent),
+                            start_new_session=True, stdin=subprocess.DEVNULL, stdout=out, stderr=out)
+    # reap it if it exits while we're still around, so a dead agent never lingers as a "live" zombie pid
+    threading.Thread(target=proc.wait, daemon=True).start()
+    return "started in the background"
+
+
 # --------------------------------------------------------------------------- git
 def ensure_checkout(owner_repo: str, number: int, sha: str) -> Path:
     """Partial clone per repo (cached) + a detached worktree per PR at the head sha."""
@@ -1143,8 +1186,12 @@ class Orchestrator:
             fcntl.flock(self._lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             other = orchestrator_info()
-            sys.exit(f"another orchestrator is already running (pid {other['pid'] if other else '?'}); not starting a second one")
+            # exit 0 so launchd (KeepAlive SuccessfulExit=false) doesn't keep retrying while another copy runs
+            print(f"another orchestrator is already running (pid {other['pid'] if other else '?'}); "
+                  "not starting a second one", file=sys.stderr)
+            sys.exit(0)
         started = now_iso()
+        self.heartbeat(started)  # visible to the UI right away, before the first (slow) poll
         self.baseline()
         self.resume_watching()
         log.info("orchestrator up as @%s, mode=%s", self.me, self.cfg["MODE"])
@@ -1195,9 +1242,22 @@ def main():
     ap.add_argument("--unignore", nargs="+", metavar="PR", help="let these PRs be watched again")
     ap.add_argument("--pr", help="review a single PR now, e.g. HeyRevia/ace#3136 (ignores the first-start baseline)")
     ap.add_argument("--ui", action="store_true", help="open the terminal UI (installs Textual into ./.venv on first run)")
+    ap.add_argument("--start", action="store_true", help="start the agent in the background and return")
+    ap.add_argument("--stop", action="store_true", help="stop the background agent")
     args = ap.parse_args()
     if args.ui:
         os.execv(str(HERE / "prs"), [str(HERE / "prs")])
+    if args.start:
+        print(f"agent: {start_background()}  (log: {LOG_DIR / 'agent.log'})")
+        return
+    if args.stop:
+        info = orchestrator_info()
+        if not info:
+            print("agent isn't running" + (" (but something holds the lock)" if lock_held() else ""))
+            return
+        os.kill(int(info["pid"]), signal.SIGTERM)
+        print(f"stopping agent (pid {info['pid']})")
+        return
 
     for d in (STATE_DIR, REPOS_DIR, WORKTREES_DIR, REVIEWS_DIR, LOG_DIR, CMD_DIR, CHAT_DIR):
         d.mkdir(parents=True, exist_ok=True)
