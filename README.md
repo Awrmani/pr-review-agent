@@ -4,6 +4,25 @@ A local agent that watches GitHub for PRs requesting **your** review and gives e
 Claude reviewer. Each reviewer comments on the PR, keeps watching it, re-reviews every new push
 (or author reply), and pings you on Slack when the PR is ready to approve.
 
+![PR list in the terminal UI](docs/screenshots/list.png)
+
+Run `./prs` to open the terminal UI shown above. It starts the agent in the background if it isn't
+already running. More in [Terminal UI](#terminal-ui).
+
+```mermaid
+flowchart LR
+    GH[(GitHub<br/>review requests)] -->|every 3 min| O[Orchestrator]
+    O -->|one per PR| W[PR worker]
+    W -->|new commit or<br/>author reply| R["Claude review<br/>(read-only)"]
+    J[(Jira ticket)] -.-> R
+    R --> C[Review comment<br/>on the PR]
+    C --> D{Must-fix or<br/>should-fix left?}
+    D -->|yes| W
+    D -->|no| S[Slack DM:<br/>ready to approve]
+    S -->|keeps watching<br/>for new commits| W
+    UI[./prs terminal UI] <-->|status, chat,<br/>re-review / skip / approve| O
+```
+
 ```
 orchestrator (polls `gh search prs --review-requested=@me` every POLL_SECONDS)
  └─ PR worker per PR  (checks the PR every WATCH_SECONDS)
@@ -21,6 +40,25 @@ orchestrator (polls `gh search prs --review-requested=@me` every POLL_SECONDS)
    - 🟡 **Should fix — not blocking** → inline comments, author asked to fix or reply with why not
    - 💡 **Optional suggestions** → collapsed section
    - nothing found → a short **✅ LGTM**
+
+   <details><summary>Example review comment</summary>
+
+   > ### 🤖 Automated review — changes needed
+   > Adds partial refunds for captured payments. The flow matches the ticket, but the amount sent
+   > to Stripe is in the wrong unit.
+   >
+   > 🎫 **Checked against PAY-219:** covers both acceptance criteria; the "never refund more than
+   > captured" rule isn't tested.
+   >
+   > **🔴 Must fix — blocking (1)**, posted inline:
+   > `src/refunds/partial.ts:88`: `amount` is passed to Stripe in dollars, but Stripe expects cents.
+   >
+   > **🟡 Should fix — not blocking (2)**, posted inline. These won't block the merge, but please
+   > address them or reply with why not; I'll re-check after your next push or reply.
+   >
+   > ▸ 💡 Optional suggestions (1): not blocking, take or leave
+
+   </details>
 3. **Jira:** if the branch name, title or description mentions a ticket (`FD-4252`), it reads the
    ticket and checks the PR against it — unmet requirements become should-fix (must-fix if they
    clearly break the intended behaviour), and the comment says `🎫 Checked against FD-4252: …`.
@@ -101,6 +139,8 @@ copy of the agent can run at a time, so this is safe even if you also start it b
 The first run installs [Textual](https://textual.textualize.io/) into `./.venv`. The agent itself
 stays stdlib-only.
 
+![PR view: latest review on the left, chat with the PR's agent on the right](docs/screenshots/pr-view.png)
+
 **PR list.** It shows every PR the agent is handling: status (⟳ reviewing, ✅ ready, 🔴 must-fix,
 🟡 should-fix, 👀 watching, ⚠ error), title, author, open must/should counts, CI and when it was
 last reviewed. The top line says whether the agent is running.
@@ -124,6 +164,11 @@ Follow-up messages continue the same conversation, and the conversation is saved
 - `/claude` (or `ctrl+g`): open this conversation in full interactive Claude Code, in the PR's
   checkout. Exit Claude Code to come back.
 - `/clear`: start a new conversation. `Esc` stops a reply, or goes back when idle.
+
+![Approving from the UI: it warns about open must-fix and should-fix items first](docs/screenshots/approve.png)
+
+The screenshots use made-up demo data. Regenerate them with
+`.venv/bin/python docs/make_screenshots.py`.
 
 The UI never edits the state of a PR that a worker is handling. It queues a command in
 `~/.pr-review-agent/commands/`, and the agent applies it within a few seconds.
